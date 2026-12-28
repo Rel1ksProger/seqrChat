@@ -175,12 +175,13 @@ def self_test(out_path):
         ]
         for path, needle in checks:
             with urllib.request.urlopen(base + path, timeout=5) as resp:
-                body = resp.read().decode("utf-8", "replace")
+                raw = resp.read()
+                body = raw.decode("utf-8", "replace")
                 if resp.status != 200 or needle not in body:
                     ok = False
                     lines.append(f"FAIL {path}: status={resp.status}, needle={needle!r}")
                 else:
-                    lines.append(f"OK {path} ({len(body)} bytes)")
+                    lines.append(f"OK {path} ({len(raw)} bytes)")
         try:
             import server as srv
             lines.append("LAN: " + ", ".join(srv.LAN_URLS))
