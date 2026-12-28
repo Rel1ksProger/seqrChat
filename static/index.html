@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>seqrChat</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- Экран создания ключа / приглашения -->
+  <section id="setup" class="setup hidden">
+    <div class="setup-card">
+      <div class="logo-big">seqr<span>Chat</span></div>
+      <h1>Приватный чат для двоих</h1>
+      <p class="setup-lead">Один ключ — два участника. Сообщения шифруются прямо в браузере
+        (AES-GCM-256); сервер видит только шифртекст и не хранит переписку на диске.</p>
+      <p id="setupError" class="setup-error hidden"></p>
+      <button id="createKey" class="btn primary big" type="button">Создать ключ и ссылку</button>
+
+      <div id="linkBox" class="link-box hidden">
+        <p class="muted">Отправьте эту ссылку второму участнику. Она содержит секретный ключ
+          в части <code>#</code> — никому больше не передавайте.</p>
+        <div id="baseUrlRow" class="base-url-row hidden">
+          <label for="baseUrlSelect">Адрес в ссылке:</label>
+          <select id="baseUrlSelect"></select>
+        </div>
+        <div class="link-row">
+          <input id="linkInput" readonly aria-label="Ссылка-приглашение">
+          <button id="copyBtn" class="btn" type="button">Скопировать</button>
+        </div>
+        <p id="linkHint" class="hint"></p>
+        <button id="startChat" class="btn primary big" type="button">Войти в чат →</button>
+        <p class="hint">Второй участник открывает эту же ссылку — и вы в одном чате.
+          История хранится только на каждом устройстве.</p>
+      </div>
+
+      <ul class="setup-features">
+        <li>🔐 Сквозное шифрование: ключ живёт только в ссылке и в браузере</li>
+        <li>💬 Текст, фото, файлы до 15 МБ, голосовые, ответы, реакции, правка и удаление</li>
+        <li>📬 Если собеседник офлайн — сервер придержит шифртекст в памяти до 24 часов</li>
+        <li>🚫 Без регистрации, аккаунтов, рекламы и сбора данных</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- Чат -->
+  <section id="chat" class="chat hidden">
+    <header class="topbar">
+      <div class="peer">
+        <div class="avatar" id="avatar" aria-hidden="true">S</div>
+        <div class="peer-text">
+          <div class="peer-name">seqrChat <span class="badge" title="Сквозное шифрование: сервер не знает ключа и видит только шифртекст">🔒 E2E</span></div>
+          <div id="presence" class="presence">подключение…</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="searchBtn" class="icon-btn" type="button" title="Поиск по чату" aria-label="Поиск по чату">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
+        </button>
+        <button id="menuBtn" class="icon-btn" type="button" title="Меню" aria-label="Меню">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+        </button>
+        <div id="menu" class="menu hidden" role="menu">
+          <button id="menuCopyLink" type="button" role="menuitem">🔗 Скопировать ссылку</button>
+          <button id="menuTheme" type="button" role="menuitem">🌙 Тёмная тема</button>
+          <button id="menuNotify" type="button" role="menuitem">🔔 Включить уведомления</button>
+          <button id="menuExport" type="button" role="menuitem">💾 Экспорт чата в TXT</button>
+          <button id="menuClear" type="button" role="menuitem" class="danger">🗑 Очистить историю на устройстве</button>
+        </div>
+      </div>
+    </header>
+
+    <div id="searchBar" class="search-bar hidden">
+      <input id="searchInput" type="search" placeholder="Поиск по сообщениям…" autocomplete="off" aria-label="Поиск по сообщениям">
+      <span id="searchInfo" class="search-info"></span>
+      <button id="searchClose" class="icon-btn" type="button" title="Закрыть поиск" aria-label="Закрыть поиск">✕</button>
+    </div>
+
+    <div id="messages" class="messages" aria-live="polite"></div>
+
+    <button id="scrollBottom" class="scroll-bottom hidden" type="button" title="Вниз" aria-label="Прокрутить вниз">↓</button>
+
+    <div class="composer-wrap">
+      <div id="composerContext" class="composer-context hidden">
+        <div class="context-icon" id="contextIcon">↩</div>
+        <div class="context-text">
+          <div id="contextTitle" class="context-title"></div>
+          <div id="contextPreview" class="context-preview"></div>
+        </div>
+        <button id="contextCancel" class="icon-btn" type="button" title="Отменить" aria-label="Отменить">✕</button>
+      </div>
+
+      <div id="recBar" class="rec-bar hidden">
+        <span class="rec-dot"></span>
+        <span id="recTime" class="rec-time">0:00</span>
+        <span class="rec-hint">Запись голосового сообщения…</span>
+        <button id="recCancel" class="btn small" type="button">Отмена</button>
+        <button id="recStop" class="btn small primary" type="button">Отправить</button>
+      </div>
+
+      <div id="emojiPanel" class="emoji-panel hidden" role="dialog" aria-label="Выбор эмодзи"></div>
+
+      <form id="form" class="composer" autocomplete="off">
+        <button id="attachBtn" class="icon-btn" type="button" title="Прикрепить файл или фото" aria-label="Прикрепить файл">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.2 11.2l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.9 1.9 0 0 1-2.7-2.7l8.1-8.1"/></svg>
+        </button>
+        <input id="fileInput" type="file" multiple hidden>
+        <textarea id="input" rows="1" maxlength="4000" placeholder="Написать сообщение…" aria-label="Сообщение"></textarea>
+        <button id="emojiBtn" class="icon-btn" type="button" title="Эмодзи" aria-label="Эмодзи">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.3 2 3.5 2 3.5-2 3.5-2"/><circle cx="9" cy="10" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r="1" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <button id="micBtn" class="round-btn hidden" type="button" title="Записать голосовое сообщение" aria-label="Голосовое сообщение">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-1.9v-3.1A5 5 0 0 0 17 11z"/></svg>
+        </button>
+        <button id="send" class="round-btn send-btn hidden" type="submit" title="Отправить" aria-label="Отправить">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3L10 14"/><path d="M21 3l-7 18-4-7-7-4 18-7z"/></svg>
+        </button>
+      </form>
+    </div>
+
+    <div id="dropOverlay" class="drop-overlay hidden">Отпустите файл, чтобы отправить</div>
+  </section>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+</div>
+
+<script src="/crypto.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+android/debug.keystore
+android/build/
+dist-android/*.idsig
+.multitool/
