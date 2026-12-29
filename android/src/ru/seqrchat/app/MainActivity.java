@@ -8,7 +8,10 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -16,9 +19,12 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
+import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -63,19 +69,20 @@ public class MainActivity extends Activity {
     private String currentUrl = null;
     private LocalServer localServer = null;
     private boolean localMode = false;
+    private Handler uiHandler = null;
+    private Runnable pageWatchdog = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(Color.parseColor("#17212b"));
         getWindow().setNavigationBarColor(Color.parseColor("#0e1621"));
+        uiHandler = new Handler(Looper.getMainLooper());
 
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         String shared = extractSharedLink(getIntent());
         if (shared != null) {
-            prefs.edit().putString(KEY_URL, shared).putString(KEY_MODE, MODE_REMOTE).apply();
-            localMode = false;
-            showWeb(shared);
+            openRemote(shared);
             return;
         }
         String mode = prefs.getString(KEY_MODE, null);
@@ -163,9 +170,14 @@ public class MainActivity extends Activity {
     }
 
     private void showStartScreen(String prefill) {
+        showStartScreen(prefill, null);
+    }
+
+    private void showStartScreen(String prefill, String error) {
         stopLocalServer();
         localMode = false;
         currentUrl = null;
+        cancelPageWatchdog();
         if (webView != null) {
             ViewGroup parent = (ViewGroup) webView.getParent();
             if (parent != null) parent.removeView(webView);
@@ -202,6 +214,20 @@ public class MainActivity extends Activity {
         sub.setGravity(Gravity.CENTER);
         sub.setPadding(0, dp(4), 0, dp(16));
         startView.addView(sub);
+
+        if (error != null && !error.isEmpty()) {
+            TextView err = new TextView(this);
+            err.setText(error);
+            err.setTextColor(Color.parseColor("#ff9a9a"));
+            err.setTextSize(14f);
+            err.setBackgroundColor(Color.parseColor("#3a1d24"));
+            err.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            elp.topMargin = dp(4);
+            elp.bottomMargin = dp(12);
+            startView.addView(err, elp);
+        }
 
         TextView hint = new TextView(this);
         hint.setText("Создайте личный или групповой чат прямо на телефоне — встроенный сервер уже в приложении, а на экране откроются «Мои чаты».\n\n"
@@ -265,7 +291,7 @@ public class MainActivity extends Activity {
         setContentView(scroll);
     }
 
-    private void startLocalChat() {
+    private boolean startLocalServer(int preferredPort) {
         stopLocalServer();
         try {
             LocalServer.AssetSource source = new LocalServer.AssetSource() {
@@ -283,19 +309,64 @@ public class MainActivity extends Activity {
                 }
             };
             LocalServer srv = new LocalServer(source);
-            srv.start();
+            srv.start(preferredPort);
             localServer = srv;
-            localMode = true;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_MODE, MODE_LOCAL).apply();
-            showWeb(srv.getLocalUrl());
+            return true;
         } catch (Exception exc) {
             localServer = null;
             Toast.makeText(this, "Не удалось запустить встроенный сервер: " + exc.getMessage(), Toast.LENGTH_LONG).show();
-            showStartScreen(null);
+            return false;
         }
     }
 
+    private void startLocalChat() {
+        if (!startLocalServer(8765)) {
+            showStartScreen(null, "Не удалось запустить встроенный сервер. Попробуйте ещё раз или подключитесь к серверу на компьютере.");
+            return;
+        }
+        localMode = true;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_MODE, MODE_LOCAL).apply();
+        showWeb(localServer.getLocalUrl());
+    }
+
+    /**
+     * Если ссылка ведёт на этот же телефон (127.0.0.1 или его Wi‑Fi-адрес), не останавливаем
+     * встроенный сервер, а открываем ссылку через 127.0.0.1 — иначе WebView получал бы
+     * пустой тёмный экран из-за остановленного сервера и терял бы локальную историю.
+     */
+    private String routeOwnLink(String rawUrl) {
+        Uri u;
+        try {
+            u = Uri.parse(rawUrl);
+        } catch (Exception exc) {
+            return null;
+        }
+        if (u == null || u.getScheme() == null || !"http".equalsIgnoreCase(u.getScheme())) return null;
+        String host = u.getHost();
+        if (host == null || host.isEmpty()) return null;
+        String path = u.getPath();
+        if (path != null && !path.isEmpty() && !"/".equals(path) && !"/index.html".equals(path)) return null;
+        boolean loopback = "127.0.0.1".equals(host)
+                || "localhost".equalsIgnoreCase(host)
+                || "::1".equals(host)
+                || "[::1]".equals(host);
+        if (!loopback && !LocalServer.isDeviceAddress(host)) return null;
+        if (localServer == null || !localServer.isRunning()) {
+            int preferred = u.getPort() > 0 ? u.getPort() : 8765;
+            if (!startLocalServer(preferred)) return null;
+        }
+        String frag = u.getEncodedFragment();
+        return localServer.getLocalUrl() + (frag != null && !frag.isEmpty() ? "#" + frag : "");
+    }
+
     private void openRemote(String url) {
+        String own = routeOwnLink(url);
+        if (own != null) {
+            localMode = true;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_MODE, MODE_LOCAL).apply();
+            showWeb(own);
+            return;
+        }
         stopLocalServer();
         localMode = false;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -314,6 +385,7 @@ public class MainActivity extends Activity {
 
     private void showWeb(String url) {
         currentUrl = url;
+        cancelPageWatchdog();
         if (startView != null) {
             ViewGroup parent = (ViewGroup) startView.getParent();
             if (parent != null) parent.removeView(startView);
@@ -342,6 +414,34 @@ public class MainActivity extends Activity {
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView view, String url) {
                     return handleUrl(Uri.parse(url));
+                }
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    super.onPageFinished(view, url);
+                    if (view == webView && startView == null) scheduleUiWatchdog(view);
+                }
+
+                @Override
+                public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                    if (request != null && request.isForMainFrame()) {
+                        String desc = error != null && error.getDescription() != null
+                                ? error.getDescription().toString() : "сеть недоступна";
+                        showWebError(view, "Не удалось открыть чат (" + desc + "). Проверьте, что сервер seqrChat запущен и телефон в той же Wi‑Fi сети, или создайте чат на телефоне.");
+                    }
+                }
+
+                @Override
+                public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+                    if (request != null && request.isForMainFrame() && errorResponse != null && errorResponse.getStatusCode() >= 400) {
+                        showWebError(view, "Сервер ответил ошибкой HTTP " + errorResponse.getStatusCode() + ". Проверьте адрес сервера seqrChat и попробуйте снова.");
+                    }
+                }
+
+                @Override
+                public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                    handler.cancel();
+                    showWebError(view, "Не удалось установить защищённое соединение (сертификат отклонён). Проверьте адрес сервера seqrChat.");
                 }
 
                 private boolean handleUrl(Uri u) {
@@ -413,7 +513,53 @@ public class MainActivity extends Activity {
         } else {
             setContentView(webView);
         }
-        webView.loadUrl(url);
+        String existing = webView.getUrl();
+        if (url.equals(existing)) {
+            webView.reload();
+        } else {
+            webView.loadUrl(url);
+        }
+    }
+
+    private void cancelPageWatchdog() {
+        if (pageWatchdog != null && uiHandler != null) {
+            uiHandler.removeCallbacks(pageWatchdog);
+            pageWatchdog = null;
+        }
+    }
+
+    private void showWebError(final WebView view, final String message) {
+        if (view == null || view != webView) return;
+        view.post(new Runnable() {
+            @Override public void run() {
+                if (webView != view || startView != null) return;
+                String prefill = localMode ? null : currentUrl;
+                showStartScreen(prefill, message);
+            }
+        });
+    }
+
+    private void scheduleUiWatchdog(final WebView view) {
+        if (uiHandler == null) return;
+        cancelPageWatchdog();
+        pageWatchdog = new Runnable() {
+            @Override public void run() {
+                pageWatchdog = null;
+                if (webView != view || startView != null) return;
+                view.evaluateJavascript(
+                        "(function(){try{function v(id){var e=document.getElementById(id);return !!(e&&!e.classList.contains('hidden'));}return (v('setup')||v('join')||v('chat'))?'shown':'hidden';}catch(e){return 'hidden';}})()",
+                        new ValueCallback<String>() {
+                            @Override public void onReceiveValue(String value) {
+                                if (webView != view || startView != null) return;
+                                if (value == null || value.indexOf("shown") < 0) {
+                                    String prefill = localMode ? null : currentUrl;
+                                    showStartScreen(prefill, "Страница загрузилась, но интерфейс не запустился. Обновите Android System WebView в Google Play или проверьте подключение к серверу.");
+                                }
+                            }
+                        });
+            }
+        };
+        uiHandler.postDelayed(pageWatchdog, 5000);
     }
 
     @Override
@@ -472,6 +618,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelPageWatchdog();
         stopLocalServer();
         if (webView != null) {
             webView.stopLoading();

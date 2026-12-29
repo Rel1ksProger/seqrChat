@@ -798,7 +798,11 @@ public class LocalServer {
 
     // ---------- LAN-адреса ----------
 
-    private static List<String> buildLanUrls(int port) {
+    public static boolean isDeviceAddress(String host) {
+        return host != null && detectLanIps().contains(host);
+    }
+
+    private static List<String> detectLanIps() {
         List<String> ips = new ArrayList<String>();
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
@@ -840,8 +844,12 @@ public class LocalServer {
                 return 2;
             }
         });
+        return ips;
+    }
+
+    private static List<String> buildLanUrls(int port) {
         List<String> urls = new ArrayList<String>();
-        for (String ip : ips) urls.add("http://" + ip + ":" + port);
+        for (String ip : detectLanIps()) urls.add("http://" + ip + ":" + port);
         return urls;
     }
 }

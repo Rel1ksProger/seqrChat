@@ -842,8 +842,11 @@ function updateLinkInput() {
 }
 
 async function loadConfig() {
+  let timer = null;
   try {
-    const res = await fetch("/api/config");
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (ctrl) timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 2000);
+    const res = await fetch("/api/config", ctrl ? { signal: ctrl.signal } : undefined);
     if (res.ok) {
       const cfg = await res.json();
       state.config = {
@@ -851,7 +854,10 @@ async function loadConfig() {
         publicUrl: typeof cfg.publicUrl === "string" ? cfg.publicUrl : null,
       };
     }
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const options = [];
   if (state.config.publicUrl) options.push(state.config.publicUrl);
   for (const u of state.config.lan) {
@@ -2642,5 +2648,34 @@ async function start() {
   showHome();
 }
 
-start().catch((err) => console.error("Ошибка запуска:", err));
+function showFatalError(message) {
+  try {
+    chatEl.classList.add("hidden");
+    joinEl.classList.add("hidden");
+    setupEl.classList.remove("hidden");
+    resetHomeForms();
+    showSetupError(message || "Не удалось запустить приложение. Обновите страницу.");
+  } catch (_) {
+    try {
+      const box = document.createElement("div");
+      box.style.cssText = "position:fixed;left:0;right:0;top:0;padding:16px;background:#7a1f1f;color:#fff;z-index:99999;font-family:sans-serif";
+      box.textContent = message || "Не удалось запустить приложение";
+      document.body.appendChild(box);
+    } catch (__) {}
+  }
+}
+
+window.addEventListener("hashchange", () => {
+  const frag = readInviteFragment();
+  if (!frag) return;
+  handleInviteFragment(frag).catch((err) => {
+    console.error("Ошибка открытия ссылки:", err);
+    showHome("Не удалось открыть ссылку-приглашение.");
+  });
+});
+
+start().catch((err) => {
+  console.error("Ошибка запуска:", err);
+  showFatalError("Не удалось запустить seqrChat: " + (err && err.message ? err.message : err));
+});
 

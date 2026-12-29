@@ -68,7 +68,7 @@ code {
   padding: 0 4px;
   border-radius: 4px;
 }
-#app { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+#app { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
