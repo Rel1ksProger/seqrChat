@@ -56,6 +56,10 @@ STATIC_ROUTES = {
     "/crypto.js": ("crypto.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    "/app-256.png": ("app-256.png", "image/png"),
+    "/app-512.png": ("app-512.png", "image/png"),
+    "/apple-touch-icon.png": ("app-256.png", "image/png"),
 }
 
 # заполняется в main()

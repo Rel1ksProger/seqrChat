@@ -109,18 +109,23 @@ def main():
         res_zip = tmp / "compiled_res.zip"
         run_tool(aapt2, ["compile", "--dir", str(HERE / "res"), "-o", str(res_zip)], env)
 
+        # В APK упаковывается веб-интерфейс: встроенный LocalServer отдаёт его из assets/static.
+        assets_dir = tmp / "assets"
+        shutil.copytree(ROOT / "static", assets_dir / "static")
+
         gen = tmp / "gen"
         gen.mkdir()
         base_apk = tmp / "base-unsigned.apk"
         run_tool(aapt2, [
             "link", "-o", str(base_apk), "-I", str(android_jar),
             "--manifest", str(HERE / "AndroidManifest.xml"),
-            "-R", str(res_zip), "--java", str(gen), "--auto-add-overlay",
+            "-R", str(res_zip), "-A", str(assets_dir),
+            "--java", str(gen), "--auto-add-overlay",
         ], env)
 
         classes = tmp / "classes"
         classes.mkdir()
-        sources = [str(HERE / "src" / "ru" / "seqrchat" / "app" / "MainActivity.java")]
+        sources = [str(p) for p in (HERE / "src").rglob("*.java")]
         sources += [str(p) for p in gen.rglob("*.java")]
         run_tool(javac, [
             "-encoding", "UTF-8", "-source", "8", "-target", "8", "-Xlint:-options",

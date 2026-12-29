@@ -172,6 +172,8 @@ def self_test(out_path):
             ("/crypto.js", "SeqrCrypto"),
             ("/style.css", ".bubble"),
             ("/favicon.svg", "<svg"),
+            ("/manifest.webmanifest", "standalone"),
+            ("/apple-touch-icon.png", "PNG"),
         ]
         for path, needle in checks:
             with urllib.request.urlopen(base + path, timeout=5) as resp:

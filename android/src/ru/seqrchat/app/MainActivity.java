@@ -25,18 +25,25 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * seqrChat для Android: WebView-обёртка для веб-приложения seqrChat.
- * Сервер seqrChat должен быть запущен на компьютере в той же сети (http://IP:8765)
- * или доступен по HTTPS-адресу. Приложение запоминает ссылку-приглашение,
+ * seqrChat для Android.
+ *
+ * Умеет работать автономно: запускает встроенный локальный сервер (LocalServer),
+ * отдающий веб-интерфейс из assets/static, поэтому личный или групповой чат можно
+ * создать прямо на телефоне. Также можно открыть ссылку-приглашение или адрес
+ * сервера seqrChat, запущенного на компьютере. Приложение запоминает выбор,
  * поддерживает выбор файлов, уведомления через WebView и запись голосовых.
  */
 public class MainActivity extends Activity {
@@ -44,6 +51,9 @@ public class MainActivity extends Activity {
     private static final int REQ_AUDIO = 1002;
     private static final String PREFS = "seqrchat";
     private static final String KEY_URL = "url";
+    private static final String KEY_MODE = "mode";
+    private static final String MODE_LOCAL = "local";
+    private static final String MODE_REMOTE = "remote";
 
     private WebView webView;
     private LinearLayout startView;
@@ -51,6 +61,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingAudioRequest;
     private String currentUrl = null;
+    private LocalServer localServer = null;
+    private boolean localMode = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -59,13 +71,18 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(Color.parseColor("#0e1621"));
 
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String saved = prefs.getString(KEY_URL, null);
         String shared = extractSharedLink(getIntent());
         if (shared != null) {
-            saved = shared;
-            prefs.edit().putString(KEY_URL, saved).apply();
+            prefs.edit().putString(KEY_URL, shared).putString(KEY_MODE, MODE_REMOTE).apply();
+            localMode = false;
+            showWeb(shared);
+            return;
         }
-        if (saved != null && !saved.isEmpty()) {
+        String mode = prefs.getString(KEY_MODE, null);
+        String saved = prefs.getString(KEY_URL, null);
+        if (MODE_LOCAL.equals(mode)) {
+            startLocalChat();
+        } else if (saved != null && !saved.isEmpty()) {
             showWeb(saved);
         } else {
             showStartScreen(null);
@@ -78,13 +95,7 @@ public class MainActivity extends Activity {
         setIntent(intent);
         String link = extractSharedLink(intent);
         if (link != null) {
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_URL, link).apply();
-            if (webView != null && startView == null) {
-                webView.loadUrl(link);
-                currentUrl = link;
-            } else {
-                showWeb(link);
-            }
+            openRemote(link);
         }
     }
 
@@ -134,7 +145,26 @@ public class MainActivity extends Activity {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    private Button makeButton(String text, boolean primary) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(16f);
+        b.setBackgroundColor(Color.parseColor(primary ? "#5288c1" : "#242f3d"));
+        return b;
+    }
+
+    private LinearLayout.LayoutParams buttonParams(int heightDp, int topMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp));
+        lp.topMargin = dp(topMarginDp);
+        return lp;
+    }
+
     private void showStartScreen(String prefill) {
+        stopLocalServer();
+        localMode = false;
         currentUrl = null;
         if (webView != null) {
             ViewGroup parent = (ViewGroup) webView.getParent();
@@ -145,12 +175,18 @@ public class MainActivity extends Activity {
         if (startView != null) {
             ViewGroup parent = (ViewGroup) startView.getParent();
             if (parent != null) parent.removeView(startView);
+            startView = null;
         }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#0e1621"));
+        scroll.setFillViewport(true);
         startView = new LinearLayout(this);
         startView.setOrientation(LinearLayout.VERTICAL);
-        startView.setBackgroundColor(Color.parseColor("#0e1621"));
-        startView.setPadding(dp(26), dp(40), dp(26), dp(20));
+        startView.setPadding(dp(24), dp(30), dp(24), dp(24));
         startView.setGravity(Gravity.CENTER_HORIZONTAL);
+        scroll.addView(startView, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView title = new TextView(this);
         title.setText("seqrChat");
@@ -160,19 +196,37 @@ public class MainActivity extends Activity {
         startView.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Приватный чат для двоих");
+        sub.setText("Приватные чаты на телефоне");
         sub.setTextColor(Color.parseColor("#e9eef2"));
         sub.setTextSize(17f);
         sub.setGravity(Gravity.CENTER);
-        sub.setPadding(0, dp(4), 0, dp(20));
+        sub.setPadding(0, dp(4), 0, dp(16));
         startView.addView(sub);
 
         TextView hint = new TextView(this);
-        hint.setText("Вставьте ссылку-приглашение целиком (например, http://192.168.0.14:8765/#k=...) или адрес сервера.\n\nСсылка содержит ключ шифрования — передавайте её только второму участнику.\n\nСервер seqrChat должен быть запущен на компьютере в той же сети или доступен по HTTPS.");
+        hint.setText("Создайте личный или групповой чат прямо на телефоне — встроенный сервер уже в приложении, а на экране откроются «Мои чаты».\n\n"
+                + "Другие участники смогут подключиться по ссылке-приглашению в той же Wi‑Fi сети. Ссылка содержит ключ шифрования — передавайте её только участникам чата.\n\n"
+                + "Если чат создан на компьютере, вставьте ссылку-приглашение или адрес сервера seqrChat ниже.");
         hint.setTextColor(Color.parseColor("#7f91a1"));
         hint.setTextSize(14f);
         hint.setPadding(0, 0, 0, dp(16));
         startView.addView(hint);
+
+        Button localBtn = makeButton("Создать чат на телефоне", true);
+        localBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startLocalChat();
+            }
+        });
+        startView.addView(localBtn, buttonParams(52, 0));
+
+        TextView orLabel = new TextView(this);
+        orLabel.setText("— или подключиться к серверу на компьютере —");
+        orLabel.setTextColor(Color.parseColor("#7f91a1"));
+        orLabel.setTextSize(13f);
+        orLabel.setGravity(Gravity.CENTER);
+        orLabel.setPadding(0, dp(22), 0, dp(8));
+        startView.addView(orLabel);
 
         urlInput = new EditText(this);
         urlInput.setSingleLine(true);
@@ -183,16 +237,10 @@ public class MainActivity extends Activity {
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setPadding(dp(14), dp(10), dp(14), dp(10));
         if (prefill != null) urlInput.setText(prefill);
-        startView.addView(urlInput, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        startView.addView(urlInput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
 
-        Button open = new Button(this);
-        open.setText("Открыть чат");
-        open.setAllCaps(false);
-        open.setTextColor(Color.WHITE);
-        open.setTextSize(16f);
-        open.setBackgroundColor(Color.parseColor("#5288c1"));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
-        lp.topMargin = dp(14);
+        Button open = makeButton("Открыть по ссылке", false);
         open.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 String url = normalizeUrl(urlInput.getText().toString());
@@ -200,20 +248,68 @@ public class MainActivity extends Activity {
                     Toast.makeText(MainActivity.this, "Введите корректную ссылку http:// или https://", Toast.LENGTH_LONG).show();
                     return;
                 }
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_URL, url).apply();
-                showWeb(url);
+                openRemote(url);
             }
         });
-        startView.addView(open, lp);
+        startView.addView(open, buttonParams(52, 10));
 
         TextView note = new TextView(this);
-        note.setText("Чтобы сменить адрес позже, нажмите «Назад» в чате (когда история переходов пуста) или отправьте ссылку в seqrChat через «Поделиться».");
+        note.setText("Вернуться к этому экрану из чата можно кнопкой «Назад» на телефоне. "
+                + "Встроенный сервер работает, пока приложение открыто; без общей Wi‑Fi сети для связи с другими устройствами нужен HTTPS-адрес сервера. "
+                + "Приложение не собирает данные, история хранится только на устройстве.");
         note.setTextColor(Color.parseColor("#5b6b7a"));
         note.setTextSize(12f);
         note.setPadding(0, dp(16), 0, 0);
         startView.addView(note);
 
-        setContentView(startView);
+        setContentView(scroll);
+    }
+
+    private void startLocalChat() {
+        stopLocalServer();
+        try {
+            LocalServer.AssetSource source = new LocalServer.AssetSource() {
+                @Override public byte[] read(String name) throws IOException {
+                    InputStream is = getAssets().open("static/" + name);
+                    try {
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                        return bos.toByteArray();
+                    } finally {
+                        try { is.close(); } catch (IOException ignored) {}
+                    }
+                }
+            };
+            LocalServer srv = new LocalServer(source);
+            srv.start();
+            localServer = srv;
+            localMode = true;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_MODE, MODE_LOCAL).apply();
+            showWeb(srv.getLocalUrl());
+        } catch (Exception exc) {
+            localServer = null;
+            Toast.makeText(this, "Не удалось запустить встроенный сервер: " + exc.getMessage(), Toast.LENGTH_LONG).show();
+            showStartScreen(null);
+        }
+    }
+
+    private void openRemote(String url) {
+        stopLocalServer();
+        localMode = false;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_URL, url)
+                .putString(KEY_MODE, MODE_REMOTE)
+                .apply();
+        showWeb(url);
+    }
+
+    private void stopLocalServer() {
+        if (localServer != null) {
+            localServer.stop();
+            localServer = null;
+        }
     }
 
     private void showWeb(String url) {
@@ -363,7 +459,7 @@ public class MainActivity extends Activity {
                     webView.goBack();
                     return true;
                 }
-                showStartScreen(currentUrl);
+                showStartScreen(localMode ? null : currentUrl);
                 return true;
             }
             if (startView != null) {
@@ -376,9 +472,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopLocalServer();
         if (webView != null) {
             webView.stopLoading();
             webView.destroy();
+            webView = null;
         }
         super.onDestroy();
     }
