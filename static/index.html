@@ -10,19 +10,46 @@
 <body>
 <div id="app">
 
-  <!-- Экран создания ключа / приглашения -->
-  <section id="setup" class="setup hidden">
-    <div class="setup-card">
+  <!-- Главный экран: мои чаты, создание группы/личного чата, вход по ссылке -->
+  <section id="setup" class="setup home hidden">
+    <div class="setup-card home-card">
       <div class="logo-big">seqr<span>Chat</span></div>
-      <h1>Приватный чат для двоих</h1>
-      <p class="setup-lead">Один ключ — два участника. Сообщения шифруются прямо в браузере
-        (AES-GCM-256); сервер видит только шифртекст и не хранит переписку на диске.</p>
+      <h1>Приватные чаты</h1>
+      <p class="setup-lead">Создайте групповой чат для компании или личный чат для двоих.
+        Ключ шифрования находится в ссылке-приглашении; сервер видит только шифртекст
+        и не хранит переписку на диске.</p>
       <p id="setupError" class="setup-error hidden"></p>
-      <button id="createKey" class="btn primary big" type="button">Создать ключ и ссылку</button>
+
+      <div id="chatList" class="chat-list"></div>
+      <div id="homeEmpty" class="home-empty">
+        <div class="empty-icon">💬</div>
+        <div class="empty-title">Чатов пока нет</div>
+        <div class="empty-sub">Создайте групповой чат или присоединитесь по ссылке-приглашению.</div>
+      </div>
+
+      <div class="home-actions">
+        <button id="newGroupBtn" class="btn primary" type="button">👥 Создать групповой чат</button>
+        <button id="createKey" class="btn" type="button">👤 Чат для двоих</button>
+      </div>
+
+      <div id="createGroupBox" class="create-box hidden">
+        <h2>Новый групповой чат</h2>
+        <label class="field" for="groupNameInput">Название группы
+          <input id="groupNameInput" type="text" maxlength="80" autocomplete="off" placeholder="Например, «Семья»">
+        </label>
+        <label class="field" for="myNameInput">Ваше имя
+          <input id="myNameInput" type="text" maxlength="50" autocomplete="off" placeholder="Например, «Аня»">
+        </label>
+        <p id="createGroupError" class="setup-error hidden"></p>
+        <div class="create-actions">
+          <button id="createGroupSubmit" class="btn primary" type="button">Создать и получить ссылку</button>
+          <button id="createGroupCancel" class="btn" type="button">Отмена</button>
+        </div>
+      </div>
 
       <div id="linkBox" class="link-box hidden">
-        <p class="muted">Отправьте эту ссылку второму участнику. Она содержит секретный ключ
-          в части <code>#</code> — никому больше не передавайте.</p>
+        <p class="muted">Отправьте эту ссылку участникам. Она содержит секретный ключ
+          в части <code>#</code> — не передавайте её посторонним.</p>
         <div id="baseUrlRow" class="base-url-row hidden">
           <label for="baseUrlSelect">Адрес в ссылке:</label>
           <select id="baseUrlSelect"></select>
@@ -33,26 +60,52 @@
         </div>
         <p id="linkHint" class="hint"></p>
         <button id="startChat" class="btn primary big" type="button">Войти в чат →</button>
-        <p class="hint">Второй участник открывает эту же ссылку — и вы в одном чате.
+        <p class="hint">Участники открывают эту же ссылку и попадают в один чат.
           История хранится только на каждом устройстве.</p>
+      </div>
+
+      <div class="join-box">
+        <label class="field" for="joinLinkInput">Присоединиться по ссылке-приглашению</label>
+        <div class="link-row">
+          <input id="joinLinkInput" type="text" autocomplete="off" placeholder="http://192.168.0.14:8765/#k=...">
+          <button id="joinLinkBtn" class="btn" type="button">Войти</button>
+        </div>
       </div>
 
       <ul class="setup-features">
         <li>🔐 Сквозное шифрование: ключ живёт только в ссылке и в браузере</li>
-        <li>💬 Текст, фото, файлы до 15 МБ, голосовые, ответы, реакции, правка и удаление</li>
+        <li>👥 Групповые чаты и чаты для двоих: имена участников, реакции, ответы, файлы до 15 МБ</li>
         <li>📬 Если собеседник офлайн — сервер придержит шифртекст в памяти до 24 часов</li>
-        <li>🚫 Без регистрации, аккаунтов, рекламы и сбора данных</li>
+        <li>🚫 Без регистрации, аккаунтов, рекламы и сбора данных; чаты хранятся локально</li>
       </ul>
+    </div>
+  </section>
+
+  <!-- Экран входа по ссылке (ввод имени для группы) -->
+  <section id="join" class="setup hidden">
+    <div class="setup-card">
+      <div class="logo-big">seqr<span>Chat</span></div>
+      <h1 id="joinTitle">Присоединиться к группе</h1>
+      <p id="joinSub" class="setup-lead"></p>
+      <label class="field" for="joinNameInput">Ваше имя в чате
+        <input id="joinNameInput" type="text" maxlength="50" autocomplete="off" placeholder="Например, «Аня»">
+      </label>
+      <p id="joinError" class="setup-error hidden"></p>
+      <button id="joinSubmit" class="btn primary big" type="button">Войти в чат</button>
+      <button id="joinCancel" class="btn big" type="button">← Назад к чатам</button>
     </div>
   </section>
 
   <!-- Чат -->
   <section id="chat" class="chat hidden">
     <header class="topbar">
+      <button id="backBtn" class="icon-btn back-btn" type="button" title="К списку чатов" aria-label="К списку чатов">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
       <div class="peer">
         <div class="avatar" id="avatar" aria-hidden="true">S</div>
         <div class="peer-text">
-          <div class="peer-name">seqrChat <span class="badge" title="Сквозное шифрование: сервер не знает ключа и видит только шифртекст">🔒 E2E</span></div>
+          <div class="peer-name"><span id="chatTitle">seqrChat</span> <span id="chatTypeBadge" class="badge hidden">группа</span> <span class="badge" title="Сквозное шифрование: сервер не знает ключа и видит только шифртекст">🔒 E2E</span></div>
           <div id="presence" class="presence">подключение…</div>
         </div>
       </div>

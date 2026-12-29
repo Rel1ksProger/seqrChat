@@ -32,8 +32,31 @@ const linkInput = $("linkInput");
 const linkHint = $("linkHint");
 const copyBtn = $("copyBtn");
 const startChatBtn = $("startChat");
+const chatListEl = $("chatList");
+const homeEmpty = $("homeEmpty");
+const newGroupBtn = $("newGroupBtn");
+const createGroupBox = $("createGroupBox");
+const groupNameInput = $("groupNameInput");
+const myNameInput = $("myNameInput");
+const createGroupError = $("createGroupError");
+const createGroupSubmit = $("createGroupSubmit");
+const createGroupCancel = $("createGroupCancel");
+const joinLinkInput = $("joinLinkInput");
+const joinLinkBtn = $("joinLinkBtn");
+
+const joinEl = $("join");
+const joinTitle = $("joinTitle");
+const joinSub = $("joinSub");
+const joinNameInput = $("joinNameInput");
+const joinError = $("joinError");
+const joinSubmit = $("joinSubmit");
+const joinCancel = $("joinCancel");
 
 const chatEl = $("chat");
+const backBtn = $("backBtn");
+const avatarEl = $("avatar");
+const chatTitleEl = $("chatTitle");
+const chatTypeBadge = $("chatTypeBadge");
 const presenceEl = $("presence");
 const searchBtn = $("searchBtn");
 const menuBtn = $("menuBtn");
@@ -77,6 +100,12 @@ const toastEl = $("toast");
 // ---------- состояние ----------
 const state = {
   sid: "",
+  uid: "",
+  chats: [],                // локальный список чатов (IndexedDB store "chats")
+  chat: null,               // активная запись чата
+  pendingInviteChat: null,  // чат, для которого показана ссылка-приглашение
+  pendingJoinChat: null,    // чат, ожидающий ввода имени
+  myName: "",
   keyBytes: null,
   keyB64: null,
   channel: null,
@@ -97,12 +126,16 @@ const state = {
   editingId: null,
   partnerOnline: false,
   partnerTyping: false,
+  partnerTypingName: "",
   presenceKnown: false,
+  presenceCount: 0,
   typingSent: false,
   typingResetTimer: null,
   partnerTypingTimer: null,
   lastPartnerSeen: 0,
   unread: 0,
+  uploading: 0,
+  chatEpoch: 0,
   searchQuery: "",
   notifyEnabled: false,
   eventChain: Promise.resolve(),
@@ -188,15 +221,70 @@ function toast(text) {
   toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 3200);
 }
 
-function readKeyFragment() {
-  const hash = location.hash || "";
-  if (!hash.startsWith("#k=")) return null;
-  return hash.slice(3);
+function parseFragmentString(str) {
+  const raw = String(str || "").replace(/^#/, "");
+  if (!raw) return null;
+  const params = new URLSearchParams(raw);
+  const k = params.get("k");
+  if (!k) return null;
+  const group = params.get("g") === "1";
+  const name = (params.get("n") || "").trim();
+  return { keyB64: k, group, name };
+}
+
+function readInviteFragment() {
+  return parseFragmentString(location.hash || "");
+}
+
+function buildHashForChat(chat) {
+  const params = new URLSearchParams();
+  params.set("k", chat.keyB64);
+  if (chat.type === "group") {
+    params.set("g", "1");
+    params.set("n", chat.name || "Групповой чат");
+  }
+  return "#" + params.toString();
+}
+
+function makeInviteLink(chat) {
+  if (!chat || !chat.keyB64 || !state.baseUrl) return "";
+  return state.baseUrl + "/" + buildHashForChat(chat);
+}
+
+function chatDisplayName(chat) {
+  if (!chat) return "seqrChat";
+  return chat.name || (chat.type === "group" ? "Групповой чат" : "Чат для двоих");
+}
+
+function initialsOf(name) {
+  const s = String(name || "?").trim();
+  if (!s) return "?";
+  const parts = s.split(/\s+/).filter(Boolean).slice(0, 2);
+  return parts.map((p) => p[0].toUpperCase()).join("") || "?";
+}
+
+const AVATAR_COLORS = ["#e17076", "#7bc862", "#65aadd", "#a695e7", "#ee7aa6", "#faa774", "#6ec9cb", "#f2ad4b"];
+function colorForString(s) {
+  let h = 0;
+  const t = String(s || "");
+  for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) >>> 0;
+  return AVATAR_COLORS[h % AVATAR_COLORS.length];
+}
+
+function fmtListTime(ts) {
+  const d = new Date(ts), now = new Date();
+  if (dayKey(ts) === dayKey(now.getTime())) return fmtTime(ts);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  if (d.getFullYear() === now.getFullYear()) return dd + "." + mm;
+  return dd + "." + mm + "." + String(d.getFullYear()).slice(-2);
 }
 
 // ---------- шифрование конвертов ----------
 async function encryptEnvelope(env) {
   env.sid = state.sid;
+  if (env.u === undefined) env.u = state.uid;
+  if (env.uname === undefined && state.myName) env.uname = state.myName;
   const plain = TE.encode(JSON.stringify(env));
   const packed = await SC.encrypt(state.keyBytes, plain);
   return b64url.encode(packed);
@@ -230,7 +318,7 @@ async function sendEnvelope(env, ephemeral = false) {
 
 // ---------- IndexedDB ----------
 const DB_NAME = "seqrchat";
-const DB_VER = 1;
+const DB_VER = 2;
 let dbPromise = null;
 
 function openDB() {
@@ -245,8 +333,17 @@ function openDB() {
       const db = req.result;
       if (!db.objectStoreNames.contains("messages")) db.createObjectStore("messages", { keyPath: "id" });
       if (!db.objectStoreNames.contains("files")) db.createObjectStore("files", { keyPath: "id" });
+      if (!db.objectStoreNames.contains("chats")) db.createObjectStore("chats", { keyPath: "channel" });
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onblocked = () => reject(new Error("IndexedDB обновляется: закройте другие вкладки seqrChat и обновите страницу"));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try { db.close(); } catch (_) {}
+        dbPromise = null;
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error || new Error("Ошибка IndexedDB"));
   });
   return dbPromise;
@@ -301,13 +398,69 @@ function persistMsg(msg) {
   });
 }
 
+function saveChatRecord(chat) {
+  if (!chat) return;
+  dbPut("chats", chat).catch((err) => {
+    if (!dbWarned) {
+      dbWarned = true;
+      toast("Список чатов не сохраняется на устройстве: " + (err && err.message ? err.message : err));
+    }
+  });
+}
+
+async function loadChatRecords() {
+  try {
+    const list = await dbGetAll("chats");
+    return (list || []).filter((c) => c && c.channel && c.keyB64).map((c) => ({
+      channel: c.channel,
+      keyB64: c.keyB64,
+      name: c.name || (c.type === "group" ? "Групповой чат" : "Чат для двоих"),
+      type: c.type === "group" ? "group" : "direct",
+      myName: c.myName || "",
+      createdAt: c.createdAt || 0,
+      lastTs: c.lastTs || 0,
+      lastPreview: c.lastPreview || "",
+      lastSender: c.lastSender || "",
+      unread: c.unread || 0,
+    }));
+  } catch (e) {
+    console.warn("loadChatRecords:", e);
+    return [];
+  }
+}
+
+function findChatRecord(channel) {
+  return state.chats.find((c) => c.channel === channel) || null;
+}
+
+// Реакции: старый формат {me:bool, them:bool} -> массив uid участников
+function normalizeReactions(rec) {
+  const raw = (rec && rec.reactions) || {};
+  const out = {};
+  for (const [emoji, v] of Object.entries(raw)) {
+    if (Array.isArray(v)) {
+      const arr = [...new Set(v.filter((x) => typeof x === "string" && x))];
+      if (arr.length) out[emoji] = arr;
+    } else if (v && typeof v === "object") {
+      const arr = [];
+      if (v.me) arr.push(state.uid || "__me__");
+      if (v.them) arr.push("__other__");
+      if (arr.length) out[emoji] = arr;
+    }
+  }
+  if (rec) rec.reactions = out;
+  return out;
+}
+
 // ---------- отрисовка сообщений ----------
 function sortedMessages() {
   return [...state.messages.values()].sort((a, b) => (a.ts - b.ts) || (a.id < b.id ? -1 : 1));
 }
 
 function authorLabel(rec) {
-  return rec && rec.mine ? "Вы" : "Собеседник";
+  if (!rec) return "Сообщение";
+  if (rec.mine) return "Вы";
+  return rec.authorName || "Собеседник";
 }
 
 function replyPreviewText(rec) {
@@ -426,6 +579,12 @@ function buildMessageNode(msg) {
   node.dataset.ts = String(msg.ts);
   const bubble = el("div", "bubble");
 
+  if (state.chat && state.chat.type === "group" && !msg.mine) {
+    const sender = el("div", "sender-name", msg.authorName || "Участник");
+    sender.style.color = colorForString(msg.authorId || msg.authorName || "x");
+    bubble.appendChild(sender);
+  }
+
   if (msg.replyTo) {
     const orig = state.messages.get(msg.replyTo);
     const quote = el("div", "reply-quote");
@@ -455,15 +614,17 @@ function buildMessageNode(msg) {
   }
   bubble.appendChild(meta);
 
-  const reactions = Object.entries(msg.reactions || {}).filter(([, v]) => v && (v.me || v.them));
+  const reactionsMap = normalizeReactions(msg);
+  const reactions = Object.entries(reactionsMap).filter(([, users]) => Array.isArray(users) && users.length);
   if (reactions.length && !msg.deleted) {
     const row = el("div", "reactions");
-    for (const [emoji, v] of reactions) {
-      const count = (v.me ? 1 : 0) + (v.them ? 1 : 0);
-      const chip = el("button", "reaction" + (v.me ? " mine" : ""), emoji + (count > 1 ? " " + count : ""));
+    for (const [emoji, users] of reactions) {
+      const count = users.length;
+      const isMine = users.includes(state.uid);
+      const chip = el("button", "reaction" + (isMine ? " mine" : ""), emoji + (count > 1 ? " " + count : ""));
       chip.type = "button";
       chip.dataset.emoji = emoji;
-      chip.title = "Переключить свою реакцию";
+      chip.title = count > 1 ? "Реакция (" + count + ")" : "Переключить свою реакцию";
       row.appendChild(chip);
     }
     bubble.appendChild(row);
@@ -481,7 +642,7 @@ function buildMessageNode(msg) {
     add("↩", "Ответить", "reply");
     add("😀", "Реакция", "react");
     if (msg.mine && msg.kind === "text") add("✏️", "Изменить", "edit");
-    if (msg.mine) add("🗑", "Удалить у обоих", "delete");
+    if (msg.mine) add("🗑", "Удалить у всех", "delete");
     if (msg.kind === "text") add("⧉", "Копировать текст", "copy");
     if (msg.kind === "file" && msg.file && msg.file.ready) add("⬇", "Скачать", "download");
     bubble.appendChild(actions);
@@ -567,7 +728,8 @@ function updateScrollBtn() {
 }
 
 function updateTitle() {
-  document.title = (state.unread > 0 ? "(" + state.unread + ") " : "") + "seqrChat";
+  const prefix = state.unread > 0 ? "(" + state.unread + ") " : "";
+  document.title = state.chat ? prefix + chatDisplayName(state.chat) + " — seqrChat" : prefix + "seqrChat";
 }
 
 function insertMessageNode(msg, opts = {}) {
@@ -588,6 +750,7 @@ function insertMessageNode(msg, opts = {}) {
     scrollToBottom(false);
   }
   updateScrollBtn();
+  if (state.chat) updateActiveChatSummary();
 }
 
 function replaceMessageNode(msg, opts = {}) {
@@ -671,12 +834,11 @@ async function copyToClipboard(text) {
 }
 
 function inviteLink() {
-  if (!state.keyB64 || !state.baseUrl) return "";
-  return state.baseUrl + "/#k=" + state.keyB64;
+  return makeInviteLink(state.chat);
 }
 
 function updateLinkInput() {
-  linkInput.value = inviteLink();
+  linkInput.value = makeInviteLink(state.pendingInviteChat || null);
 }
 
 async function loadConfig() {
@@ -812,15 +974,14 @@ function openReactionPicker(id, anchor) {
 function toggleReaction(id, emoji) {
   const rec = state.messages.get(id);
   if (!rec || rec.deleted || !emoji) return;
-  const cur = rec.reactions[emoji];
-  const next = !(cur && cur.me);
-  if (next) {
-    const r = rec.reactions[emoji] || (rec.reactions[emoji] = {});
-    r.me = true;
-  } else if (cur) {
-    cur.me = false;
-    if (!cur.them) delete rec.reactions[emoji];
-  }
+  normalizeReactions(rec);
+  const arr = rec.reactions[emoji] || [];
+  const idx = arr.indexOf(state.uid);
+  const next = idx < 0;
+  if (next) arr.push(state.uid);
+  else arr.splice(idx, 1);
+  if (arr.length) rec.reactions[emoji] = arr;
+  else delete rec.reactions[emoji];
   persistMsg(rec);
   replaceMessageNode(rec, { keepScroll: true });
   sendEnvelope({ t: "react", id, emoji, on: next }, false).catch(() => toast("Не удалось отправить реакцию"));
@@ -861,17 +1022,18 @@ function applyDelete(rec) {
   for (const other of state.messages.values()) {
     if (other.id !== rec.id && other.replyTo === rec.id) replaceMessageNode(other, { keepScroll: true });
   }
+  if (state.chat) updateActiveChatSummary();
 }
 
 async function deleteMessage(id) {
   const rec = state.messages.get(id);
   if (!rec || !rec.mine || rec.deleted) return;
-  if (!confirm("Удалить сообщение у себя и у собеседника?")) return;
+  if (!confirm("Удалить сообщение у всех участников?")) return;
   applyDelete(rec);
   try {
     await sendEnvelope({ t: "del", id }, false);
   } catch (_) {
-    toast("Удалено локально, но собеседник не получил команду");
+    toast("Удалено локально, но остальные не получили команду");
   }
 }
 
@@ -962,11 +1124,13 @@ function stopTyping() {
   }
 }
 
-function showPartnerTyping() {
+function showPartnerTyping(name) {
   state.partnerTyping = true;
+  state.partnerTypingName = String(name || "");
   clearTimeout(state.partnerTypingTimer);
   state.partnerTypingTimer = setTimeout(() => {
     state.partnerTyping = false;
+    state.partnerTypingName = "";
     updatePresenceText();
   }, 5000);
   updatePresenceText();
@@ -974,6 +1138,7 @@ function showPartnerTyping() {
 
 function hidePartnerTyping() {
   state.partnerTyping = false;
+  state.partnerTypingName = "";
   clearTimeout(state.partnerTypingTimer);
   updatePresenceText();
 }
@@ -985,12 +1150,19 @@ function setPresence(text, online, extraClass) {
 }
 
 function updatePresenceText() {
+  const isGroup = !!(state.chat && state.chat.type === "group");
   if (state.partnerTyping) {
-    setPresence("печатает…", true, "typing");
+    const text = isGroup && state.partnerTypingName ? state.partnerTypingName + " печатает…" : "печатает…";
+    setPresence(text, true, "typing");
     return;
   }
   if (!state.presenceKnown) {
     setPresence("подключение…", false);
+    return;
+  }
+  if (isGroup) {
+    if (state.partnerOnline) setPresence("в сети: " + (state.presenceCount || 2), true);
+    else setPresence("только вы в сети", false);
     return;
   }
   if (state.partnerOnline) {
@@ -1007,6 +1179,7 @@ function updatePresenceText() {
 function onPresence(count) {
   const online = count >= 2;
   state.presenceKnown = true;
+  state.presenceCount = Number(count) || 0;
   if (!online && state.partnerOnline) {
     state.lastPartnerSeen = Date.now();
     hidePartnerTyping();
@@ -1040,23 +1213,28 @@ function playBeep() {
 }
 
 function incomingPreview(rec) {
-  if (rec.deleted) return "Сообщение удалено";
-  if (rec.kind === "file" && rec.file) {
-    if (rec.file.voice) return "🎤 Голосовое сообщение";
-    if ((rec.file.mime || "").startsWith("image/")) return "🖼 Фото: " + (rec.file.name || "");
-    return "📎 Файл: " + (rec.file.name || "");
+  let body;
+  if (rec.deleted) body = "Сообщение удалено";
+  else if (rec.kind === "file" && rec.file) {
+    if (rec.file.voice) body = "🎤 Голосовое сообщение";
+    else if ((rec.file.mime || "").startsWith("image/")) body = "🖼 Фото: " + (rec.file.name || "");
+    else body = "📎 Файл: " + (rec.file.name || "");
+  } else {
+    const t = rec.text || "";
+    body = t.length > 140 ? t.slice(0, 140) + "…" : t;
   }
-  const t = rec.text || "";
-  return t.length > 140 ? t.slice(0, 140) + "…" : t;
+  if (state.chat && state.chat.type === "group" && !rec.mine && rec.authorName) body = rec.authorName + ": " + body;
+  return body;
 }
 
 function notifyIncoming(rec, force) {
+  if (rec.mine) return;
   if (rec.kind === "file" && rec.file && !rec.file.ready && !force) return;
   playBeep();
   if (document.visibilityState !== "hidden") return;
   if (!state.notifyEnabled || !("Notification" in window) || Notification.permission !== "granted") return;
   try {
-    const n = new Notification("seqrChat", { body: incomingPreview(rec), tag: rec.id || "seqrchat" });
+    const n = new Notification(state.chat ? chatDisplayName(state.chat) : "seqrChat", { body: incomingPreview(rec), tag: rec.id || "seqrchat" });
     n.onclick = () => {
       try { window.focus(); } catch (_) {}
       n.close();
@@ -1148,6 +1326,7 @@ async function sendFile(file, isVoice) {
   const ts = Date.now();
   const rec = {
     id, chat: state.channel, ts, mine: true, kind: "file", text: "",
+    authorId: state.uid, authorName: state.myName || "",
     replyTo: state.replyTo, editedTs: 0, deleted: false, reactions: {}, status: "sending",
     file: {
       name: file.name || (isVoice ? "voice.webm" : "file.bin"),
@@ -1168,6 +1347,7 @@ async function sendFile(file, isVoice) {
     console.warn("Не удалось сохранить файл в IndexedDB", e);
   }
   insertMessageNode(rec, { fromOther: false });
+  state.uploading = (state.uploading || 0) + 1;
   try {
     await uploadFileRecord(rec, file);
   } catch (err) {
@@ -1177,6 +1357,8 @@ async function sendFile(file, isVoice) {
       replaceMessageNode(rec, { keepScroll: true });
       toast("Не удалось отправить файл");
     }
+  } finally {
+    state.uploading = Math.max(0, (state.uploading || 1) - 1);
   }
 }
 
@@ -1202,14 +1384,16 @@ function handleFileMeta(env) {
   if (typeof env.id !== "string" || !env.id) return;
   const existing = state.messages.get(env.id);
   if (existing) {
-    if (existing.kind === "file" && existing.file && !existing.file.ready && !existing.mine) {
+    if (existing.kind === "file" && existing.file && !existing.file.ready) {
       ensureReceiving(existing);
     }
     return;
   }
   const chunks = Math.max(1, Number(env.chunks) | 0);
+  const mine = !!(env.u && env.u === state.uid);
   const rec = {
-    id: env.id, chat: state.channel, ts: Number(env.ts) || Date.now(), mine: false, kind: "file", text: "",
+    id: env.id, chat: state.channel, ts: Number(env.ts) || Date.now(), mine, kind: "file", text: "",
+    authorId: env.u || null, authorName: String(env.uname || ""),
     replyTo: env.replyTo || null, editedTs: 0, deleted: false, reactions: {}, status: "sent",
     file: {
       name: String(env.name || "файл"),
@@ -1223,13 +1407,13 @@ function handleFileMeta(env) {
   state.messages.set(rec.id, rec);
   persistMsg(rec);
   ensureReceiving(rec);
-  insertMessageNode(rec, { fromOther: true });
+  insertMessageNode(rec, { fromOther: !mine });
   notifyIncoming(rec, false);
 }
 
 function handleChunk(env) {
   const rec = state.messages.get(env.id);
-  if (!rec || rec.kind !== "file" || !rec.file || rec.deleted || rec.file.ready || rec.mine) return;
+  if (!rec || rec.kind !== "file" || !rec.file || rec.deleted || rec.file.ready) return;
   const entry = ensureReceiving(rec);
   const idx = Number(env.i) | 0;
   if (idx < 0 || idx >= rec.file.chunks) return;
@@ -1295,8 +1479,10 @@ async function completeIncomingFile(rec, entry) {
     }
     persistMsg(rec);
     replaceMessageNode(rec, { keepScroll: true });
-    maybeMarkRead(rec.id);
-    notifyIncoming(rec, true);
+    if (!rec.mine) {
+      maybeMarkRead(rec.id);
+      notifyIncoming(rec, true);
+    }
   } catch (_) {
     rec.file.missing = true;
     persistMsg(rec);
@@ -1308,16 +1494,20 @@ async function completeIncomingFile(rec, entry) {
 function incomingText(env) {
   if (typeof env.id !== "string" || !env.id) return;
   if (state.messages.has(env.id)) return;
+  const mine = !!(env.u && env.u === state.uid);
   const rec = {
-    id: env.id, chat: state.channel, ts: Number(env.ts) || Date.now(), mine: false, kind: "text",
-    text: String(env.text || ""), replyTo: env.replyTo || null, editedTs: 0, deleted: false,
+    id: env.id, chat: state.channel, ts: Number(env.ts) || Date.now(), mine, kind: "text",
+    text: String(env.text || ""), authorId: env.u || null, authorName: String(env.uname || ""),
+    replyTo: env.replyTo || null, editedTs: 0, deleted: false,
     reactions: {}, status: "sent",
   };
   state.messages.set(rec.id, rec);
   persistMsg(rec);
-  insertMessageNode(rec, { fromOther: true });
-  maybeMarkRead(rec.id);
-  notifyIncoming(rec, false);
+  insertMessageNode(rec, { fromOther: !mine });
+  if (!mine) {
+    maybeMarkRead(rec.id);
+    notifyIncoming(rec, false);
+  }
 }
 
 async function processEnvelope(env) {
@@ -1329,39 +1519,43 @@ async function processEnvelope(env) {
     case "edit": {
       const rec = state.messages.get(env.id);
       if (!rec || rec.deleted || rec.kind !== "text") return;
+      if (env.u && rec.authorId && env.u !== rec.authorId) return;
       const text = String(env.text || "");
       if (!text) return;
       rec.text = text;
       rec.editedTs = Number(env.ts) || Date.now();
       persistMsg(rec);
       replaceMessageNode(rec, { keepScroll: true });
+      if (state.chat) updateActiveChatSummary();
       return;
     }
     case "del": {
       const rec = state.messages.get(env.id);
       if (!rec || rec.deleted) return;
+      if (env.u && rec.authorId && env.u !== rec.authorId) return;
       applyDelete(rec);
       return;
     }
     case "react": {
       const rec = state.messages.get(env.id);
       if (!rec || rec.deleted || !env.emoji) return;
+      normalizeReactions(rec);
       const emoji = String(env.emoji).slice(0, 16);
+      const actorId = env.u || "__other__";
+      let arr = rec.reactions[emoji] || [];
       if (env.on) {
-        const r = rec.reactions[emoji] || (rec.reactions[emoji] = {});
-        r.them = true;
-      } else if (rec.reactions[emoji]) {
-        rec.reactions[emoji].them = false;
-        if (!rec.reactions[emoji].me) delete rec.reactions[emoji];
+        if (!arr.includes(actorId)) arr.push(actorId);
       } else {
-        return;
+        arr = arr.filter((x) => x !== actorId);
       }
+      if (arr.length) rec.reactions[emoji] = arr;
+      else delete rec.reactions[emoji];
       persistMsg(rec);
       replaceMessageNode(rec, { keepScroll: true });
       return;
     }
     case "typing": {
-      if (env.on) showPartnerTyping();
+      if (env.on) showPartnerTyping(env.uname || "");
       else hidePartnerTyping();
       return;
     }
@@ -1391,6 +1585,7 @@ async function processEnvelope(env) {
 }
 
 async function handleRelayMessage(ev) {
+  const epoch = state.chatEpoch;
   if (!ev || typeof ev.ct !== "string") return;
   if (typeof ev.id === "string") {
     if (state.seenEventIds.has(ev.id)) return;
@@ -1404,9 +1599,10 @@ async function handleRelayMessage(ev) {
   try {
     env = await decryptEnvelope(ev.ct);
   } catch (_) {
-    addSystemMessage("Не удалось расшифровать сообщение (повреждено или другой ключ)");
+    if (epoch === state.chatEpoch) addSystemMessage("Не удалось расшифровать сообщение (повреждено или другой ключ)");
     return;
   }
+  if (epoch !== state.chatEpoch) return;
   if (!env || typeof env !== "object") return;
   if (env.sid === state.sid || state.ownSids.has(env.sid)) return;
   await processEnvelope(env);
@@ -1414,17 +1610,22 @@ async function handleRelayMessage(ev) {
 
 function connectEvents() {
   if (state.source) state.source.close();
+  const epoch = state.chatEpoch;
+  state.eventChain = Promise.resolve();
   state.presenceKnown = false;
   updatePresenceText();
   const es = new EventSource("/api/events?c=" + encodeURIComponent(state.channel));
   state.source = es;
   es.onopen = () => {
+    if (epoch !== state.chatEpoch) return;
     if (!state.presenceKnown) setPresence("подключено", true);
   };
   es.onerror = () => {
+    if (epoch !== state.chatEpoch) return;
     setPresence("переподключение…", false);
   };
   es.onmessage = (e) => {
+    if (epoch !== state.chatEpoch) return;
     let ev;
     try { ev = JSON.parse(e.data); } catch (_) { return; }
     if (ev.type === "presence") {
@@ -1433,7 +1634,7 @@ function connectEvents() {
     }
     if (ev.type === "msg") {
       state.eventChain = state.eventChain
-        .then(() => handleRelayMessage(ev))
+        .then(() => (epoch === state.chatEpoch ? handleRelayMessage(ev) : null))
         .catch((err) => console.error("Ошибка обработки события:", err));
     }
   };
@@ -1444,6 +1645,7 @@ async function loadHistory() {
     const all = await dbGetAll("messages");
     for (const m of all) {
       if (!m || m.chat !== state.channel) continue;
+      normalizeReactions(m);
       if (m.mine && m.status === "sending") m.status = "failed";
       if (m.kind === "file" && m.file) {
         if (m.deleted) {
@@ -1487,6 +1689,7 @@ async function submitComposer() {
     rec.editedTs = Date.now();
     persistMsg(rec);
     replaceMessageNode(rec, { keepScroll: true });
+    if (state.chat) updateActiveChatSummary();
     try {
       await sendEnvelope({ t: "edit", id, text, ts: rec.editedTs }, false);
     } catch (_) {
@@ -1510,6 +1713,7 @@ async function submitComposer() {
   const ts = Date.now();
   const rec = {
     id, chat: state.channel, ts, mine: true, kind: "text", text,
+    authorId: state.uid, authorName: state.myName || "",
     replyTo, editedTs: 0, deleted: false, reactions: {}, status: "sending",
   };
   state.messages.set(id, rec);
@@ -1559,7 +1763,7 @@ async function retryMessage(id) {
 function exportChat() {
   const lines = [];
   for (const m of sortedMessages()) {
-    const who = m.mine ? "Вы" : "Собеседник";
+    const who = m.mine ? "Вы" : (m.authorName || "Собеседник");
     const when = new Date(m.ts).toLocaleString("ru-RU");
     const body = m.deleted
       ? "[сообщение удалено]"
@@ -1576,7 +1780,8 @@ function exportChat() {
   const url = URL.createObjectURL(blob);
   const a = el("a");
   a.href = url;
-  a.download = "seqrchat-" + new Date().toISOString().slice(0, 10) + ".txt";
+  const safeName = (state.chat ? chatDisplayName(state.chat) : "chat").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40) || "chat";
+  a.download = "seqrchat-" + safeName + "-" + new Date().toISOString().slice(0, 10) + ".txt";
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -1585,7 +1790,7 @@ function exportChat() {
 }
 
 async function clearHistory() {
-  if (!confirm("Очистить историю на этом устройстве? Собеседника это не затронет.")) return;
+  if (!confirm("Очистить историю этого чата на этом устройстве? Остальных участников это не затронет.")) return;
   for (const m of state.messages.values()) {
     if (state.objectUrls.has(m.id)) {
       try { URL.revokeObjectURL(state.objectUrls.get(m.id)); } catch (_) {}
@@ -1612,6 +1817,13 @@ async function clearHistory() {
   } catch (_) {}
   updateComposerContext();
   renderAllMessages();
+  if (state.chat) {
+    state.chat.lastTs = 0;
+    state.chat.lastPreview = "";
+    state.chat.lastSender = "";
+    state.chat.unread = 0;
+    saveChatRecord(state.chat);
+  }
   updateTitle();
   toast("История на этом устройстве очищена");
 }
@@ -1768,28 +1980,280 @@ function setupTheme() {
   applyTheme(t);
 }
 
-// ---------- состояние экранов ----------
+// ---------- состояние экранов и список чатов ----------
 function showSetupError(message) {
   setupError.textContent = message || "";
   setupError.classList.toggle("hidden", !message);
 }
 
-function showSetup(message) {
-  chatEl.classList.add("hidden");
-  setupEl.classList.remove("hidden");
-  linkBox.classList.add("hidden");
+function showCreateGroupError(message) {
+  createGroupError.textContent = message || "";
+  createGroupError.classList.toggle("hidden", !message);
+}
+
+function showJoinError(message) {
+  joinError.textContent = message || "";
+  joinError.classList.toggle("hidden", !message);
+}
+
+function updateActiveChatSummary() {
+  if (!state.chat) return;
+  const list = sortedMessages();
+  const last = list[list.length - 1];
+  if (!last) {
+    state.chat.lastTs = 0;
+    state.chat.lastPreview = "";
+    state.chat.lastSender = "";
+  } else {
+    let preview;
+    if (last.deleted) preview = "Сообщение удалено";
+    else if (last.kind === "file" && last.file) {
+      preview = last.file.voice ? "🎤 Голосовое сообщение"
+        : (last.file.mime || "").startsWith("image/") ? "🖼 Фото"
+          : "📎 " + (last.file.name || "файл");
+    } else preview = last.text || "";
+    if (preview.length > 140) preview = preview.slice(0, 140) + "…";
+    const sender = last.mine ? "Вы" : (last.authorName || (state.chat.type === "group" ? "Участник" : "Собеседник"));
+    state.chat.lastTs = last.ts || 0;
+    state.chat.lastPreview = preview;
+    state.chat.lastSender = sender;
+  }
+  saveChatRecord(state.chat);
+}
+
+function saveActiveChatMeta() {
+  if (!state.chat) return;
+  state.chat.unread = state.unread || 0;
+  updateActiveChatSummary();
+}
+
+function closeActiveChat() {
+  if (state.source) {
+    try { state.source.close(); } catch (_) {}
+    state.source = null;
+  }
+  state.chatEpoch = (state.chatEpoch || 0) + 1;
+  clearTimeout(state.typingResetTimer);
+  clearTimeout(state.partnerTypingTimer);
+  if (readTimer) {
+    clearTimeout(readTimer);
+    readTimer = null;
+  }
+  pendingReadIds.clear();
+  if (state.recording) stopRecording(true);
+  for (const url of state.objectUrls.values()) {
+    try { URL.revokeObjectURL(url); } catch (_) {}
+  }
+  for (const entry of state.receiving.values()) {
+    if (entry && entry.timer) clearTimeout(entry.timer);
+  }
+  state.messages.clear();
+  state.dom.clear();
+  state.blobs.clear();
+  state.objectUrls.clear();
+  state.receiving.clear();
+  state.seenEventIds.clear();
+  state.pendingSelf.clear();
+  state.unreadIncoming.clear();
+  state.replyTo = null;
+  state.editingId = null;
+  state.searchQuery = "";
+  state.partnerOnline = false;
+  state.partnerTyping = false;
+  state.partnerTypingName = "";
+  state.presenceKnown = false;
+  state.presenceCount = 0;
+  state.lastPartnerSeen = 0;
+  state.unread = 0;
+  state.typingSent = false;
+  state.uploading = 0;
+  state.myName = "";
+  state.chat = null;
+  state.keyBytes = null;
+  state.keyB64 = null;
+  state.channel = null;
   state.ready = false;
+  messagesEl.innerHTML = "";
+  searchInput.value = "";
+  searchBar.classList.add("hidden");
+  searchInfo.textContent = "";
+  composerContext.classList.add("hidden");
+  updateTitle();
+}
+
+function updateChatHeader() {
+  if (!state.chat) return;
+  const name = chatDisplayName(state.chat);
+  chatTitleEl.textContent = name;
+  avatarEl.textContent = initialsOf(name);
+  avatarEl.style.background = "linear-gradient(135deg, " + colorForString(state.chat.channel || name) + ", #2b5278)";
+  chatTypeBadge.classList.toggle("hidden", state.chat.type !== "group");
+  updateTitle();
+}
+
+function resetHomeForms() {
+  createKeyBtn.disabled = false;
+  createKeyBtn.textContent = "👤 Чат для двоих";
+  linkBox.classList.add("hidden");
+  createGroupBox.classList.add("hidden");
+  state.pendingInviteChat = null;
+  showCreateGroupError("");
+  showSetupError("");
+  joinLinkInput.value = "";
+  linkInput.value = "";
+  updateLinkInput();
+}
+
+function renderChatList() {
+  chatListEl.innerHTML = "";
+  const list = [...state.chats].sort((a, b) => (b.lastTs || b.createdAt || 0) - (a.lastTs || a.createdAt || 0));
+  homeEmpty.classList.toggle("hidden", list.length > 0);
+  for (const chat of list) {
+    const item = el("button", "chat-item");
+    item.type = "button";
+    const name = chatDisplayName(chat);
+    const av = el("div", "avatar chat-avatar", initialsOf(name));
+    av.style.background = "linear-gradient(135deg, " + colorForString(chat.channel || name) + ", #2b5278)";
+    const info = el("div", "chat-item-info");
+    const nameRow = el("div", "chat-item-name-row");
+    nameRow.appendChild(el("span", "chat-item-name", name));
+    if (chat.type === "group") nameRow.appendChild(el("span", "chat-type-tag", "группа"));
+    info.appendChild(nameRow);
+    const preview = chat.lastPreview
+      ? ((chat.lastSender ? chat.lastSender + ": " : "") + chat.lastPreview)
+      : "Нет сообщений";
+    info.appendChild(el("div", "chat-item-preview", preview));
+    const meta = el("div", "chat-item-meta");
+    if (chat.lastTs) meta.appendChild(el("span", "chat-item-time", fmtListTime(chat.lastTs)));
+    if (chat.unread > 0) meta.appendChild(el("span", "unread-badge", String(Math.min(99, chat.unread))));
+    item.append(av, info, meta);
+    item.addEventListener("click", () => { openChatFromList(chat); });
+    chatListEl.appendChild(item);
+  }
+}
+
+function showHome(message) {
+  closeActiveChat();
+  history.replaceState(null, "", location.pathname);
+  chatEl.classList.add("hidden");
+  joinEl.classList.add("hidden");
+  setupEl.classList.remove("hidden");
+  resetHomeForms();
+  renderChatList();
   showSetupError(message || "");
 }
 
-async function showChat() {
+function showJoinScreen(chat) {
+  closeActiveChat();
+  state.pendingJoinChat = chat;
+  history.replaceState(null, "", buildHashForChat(chat));
+  chatEl.classList.add("hidden");
   setupEl.classList.add("hidden");
+  joinEl.classList.remove("hidden");
+  joinTitle.textContent = chat.type === "group" ? "Присоединиться к группе" : "Войти в чат";
+  joinSub.textContent = chat.type === "group"
+    ? "Группа «" + chatDisplayName(chat) + "». Введите имя, которое будут видеть остальные участники."
+    : "Введите имя для чата.";
+  let lastName = chat.myName || "";
+  if (!lastName) {
+    try { lastName = localStorage.getItem("seqrchat-profile-name") || ""; } catch (_) {}
+  }
+  joinNameInput.value = lastName;
+  showJoinError("");
+  setTimeout(() => { try { joinNameInput.focus(); } catch (_) {} }, 50);
+}
+
+async function activateChat(chat) {
+  closeActiveChat();
+  state.chat = chat;
+  state.keyB64 = chat.keyB64;
+  state.keyBytes = b64url.decode(chat.keyB64);
+  state.channel = chat.channel || b64url.encode(await SC.sha256(state.keyBytes));
+  chat.channel = state.channel;
+  state.myName = chat.myName || "";
+  chat.unread = 0;
+  saveChatRecord(chat);
+  history.replaceState(null, "", buildHashForChat(chat));
+  await showChat();
+}
+
+async function openChatFromList(chat) {
+  const rec = findChatRecord(chat.channel) || chat;
+  if (rec.type === "group" && !rec.myName) {
+    showJoinScreen(rec);
+    return;
+  }
+  await activateChat(rec);
+}
+
+async function handleInviteFragment(frag) {
+  let raw;
+  try {
+    raw = b64url.decode(frag.keyB64);
+    if (raw.length !== 32) throw new Error("bad key");
+  } catch (_) {
+    showHome("Некорректная ссылка: неверный ключ.");
+    return;
+  }
+  const channel = b64url.encode(await SC.sha256(raw));
+  let chat = findChatRecord(channel);
+  const linkType = frag.group ? "group" : "direct";
+  const linkName = (frag.name || "").trim();
+  if (!chat) {
+    chat = {
+      channel, keyB64: frag.keyB64,
+      name: linkName || (linkType === "group" ? "Групповой чат" : "Чат для двоих"),
+      type: linkType, myName: "", createdAt: Date.now(),
+      lastTs: 0, lastPreview: "", lastSender: "", unread: 0,
+    };
+    state.chats.push(chat);
+    saveChatRecord(chat);
+  } else {
+    let changed = false;
+    if (linkType === "group" && chat.type !== "group") { chat.type = "group"; changed = true; }
+    if (frag.group && linkName && chat.name !== linkName) { chat.name = linkName; changed = true; }
+    if (changed) saveChatRecord(chat);
+  }
+  history.replaceState(null, "", buildHashForChat(chat));
+  if (chat.type === "group" && !chat.myName) {
+    showJoinScreen(chat);
+    return;
+  }
+  await activateChat(chat);
+}
+
+function showInviteLink(chat) {
+  state.pendingInviteChat = chat;
+  updateLinkInput();
+  const isLocal = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(state.baseUrl);
+  linkHint.textContent = isLocal
+    ? "Внимание: ссылка ведёт на этот компьютер (сервер слушает только localhost). Запустите сервер с --host 0.0.0.0 или укажите --public-url, чтобы другие участники смогли открыть ссылку."
+    : "Отправьте ссылку участникам" + (chat.type === "group" ? " группы" : "") + ". Она содержит ключ шифрования — не передавайте её посторонним.";
+  linkHint.classList.toggle("warn", isLocal);
+  linkBox.classList.remove("hidden");
+  try { linkBox.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (_) {}
+}
+
+function parseInviteInput(text) {
+  const s = String(text || "").trim();
+  if (!s) return null;
+  const hi = s.indexOf("#");
+  const fragStr = hi >= 0 ? s.slice(hi + 1) : (s.startsWith("k=") ? s : "");
+  if (!fragStr) return null;
+  return parseFragmentString(fragStr);
+}
+
+async function showChat() {
+  if (!state.chat || !state.keyBytes) return;
+  setupEl.classList.add("hidden");
+  joinEl.classList.add("hidden");
   linkBox.classList.add("hidden");
   chatEl.classList.remove("hidden");
   state.ready = true;
-  updateLinkInput();
+  updateChatHeader();
   await loadHistory();
   renderAllMessages();
+  updateActiveChatSummary();
   connectEvents();
   updatePresenceText();
   autoGrow();
@@ -2001,30 +2465,119 @@ menuTheme.addEventListener("click", () => {
   applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
 });
 
-// экран настройки
-createKeyBtn.addEventListener("click", async () => {
+// главный экран: создание чатов, вход по ссылке, выход из чата
+newGroupBtn.addEventListener("click", () => {
   showSetupError("");
-  const raw = crypto.getRandomValues(new Uint8Array(32));
-  state.keyBytes = raw;
-  state.keyB64 = b64url.encode(raw);
-  state.channel = b64url.encode(await SC.sha256(raw));
-  history.replaceState(null, "", "#k=" + state.keyB64);
-  createKeyBtn.disabled = true;
-  createKeyBtn.textContent = "Ключ создан ✓";
-  updateLinkInput();
-  const isLocal = /^https?:\/\/(127\.|localhost|\[::1\])/i.test(state.baseUrl);
-  linkHint.textContent = isLocal
-    ? "Внимание: ссылка ведёт на этот компьютер (сервер слушает только localhost). Запустите сервер с --host 0.0.0.0 или укажите --public-url, чтобы второй участник смог открыть ссылку."
-    : "Отправьте ссылку второму участнику. Она содержит ключ шифрования — не передавайте её никому другому.";
-  linkHint.classList.toggle("warn", isLocal);
-  linkBox.classList.remove("hidden");
+  showCreateGroupError("");
+  linkBox.classList.add("hidden");
+  state.pendingInviteChat = null;
+  try { myNameInput.value = localStorage.getItem("seqrchat-profile-name") || ""; } catch (_) {}
+  groupNameInput.value = "";
+  createGroupBox.classList.remove("hidden");
+  setTimeout(() => { try { groupNameInput.focus(); } catch (_) {} }, 30);
 });
 
-startChatBtn.addEventListener("click", () => {
-  showChat().catch((err) => {
+createGroupCancel.addEventListener("click", () => {
+  createGroupBox.classList.add("hidden");
+  showCreateGroupError("");
+});
+
+createGroupSubmit.addEventListener("click", async () => {
+  const name = groupNameInput.value.trim().slice(0, 80);
+  const myName = myNameInput.value.trim().slice(0, 50);
+  if (!name) { showCreateGroupError("Введите название группы"); try { groupNameInput.focus(); } catch (_) {} return; }
+  if (!myName) { showCreateGroupError("Введите ваше имя"); try { myNameInput.focus(); } catch (_) {} return; }
+  showCreateGroupError("");
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  const chat = {
+    channel: b64url.encode(await SC.sha256(raw)), keyB64: b64url.encode(raw),
+    name, type: "group", myName, createdAt: Date.now(),
+    lastTs: 0, lastPreview: "", lastSender: "", unread: 0,
+  };
+  state.chats.push(chat);
+  saveChatRecord(chat);
+  try { localStorage.setItem("seqrchat-profile-name", myName); } catch (_) {}
+  createGroupBox.classList.add("hidden");
+  showInviteLink(chat);
+});
+
+createKeyBtn.addEventListener("click", async () => {
+  showSetupError("");
+  showCreateGroupError("");
+  createGroupBox.classList.add("hidden");
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  const chat = {
+    channel: b64url.encode(await SC.sha256(raw)), keyB64: b64url.encode(raw),
+    name: "Чат для двоих", type: "direct", myName: "", createdAt: Date.now(),
+    lastTs: 0, lastPreview: "", lastSender: "", unread: 0,
+  };
+  state.chats.push(chat);
+  saveChatRecord(chat);
+  showInviteLink(chat);
+});
+
+startChatBtn.addEventListener("click", async () => {
+  const chat = state.pendingInviteChat;
+  if (!chat) return;
+  try {
+    state.pendingInviteChat = null;
+    await activateChat(chat);
+  } catch (err) {
     console.error(err);
     toast("Не удалось открыть чат");
-  });
+  }
+});
+
+joinLinkBtn.addEventListener("click", async () => {
+  const frag = parseInviteInput(joinLinkInput.value);
+  if (!frag) {
+    showSetupError("Вставьте ссылку-приглашение целиком (она содержит #k=...).");
+    return;
+  }
+  showSetupError("");
+  try {
+    await handleInviteFragment(frag);
+  } catch (err) {
+    console.error(err);
+    showSetupError("Не удалось открыть ссылку-приглашение.");
+  }
+});
+joinLinkInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); joinLinkBtn.click(); }
+});
+
+joinSubmit.addEventListener("click", async () => {
+  const chat = state.pendingJoinChat;
+  if (!chat) return;
+  const name = joinNameInput.value.trim().slice(0, 50);
+  if (!name) { showJoinError("Введите имя"); try { joinNameInput.focus(); } catch (_) {} return; }
+  showJoinError("");
+  chat.myName = name;
+  saveChatRecord(chat);
+  try { localStorage.setItem("seqrchat-profile-name", name); } catch (_) {}
+  state.pendingJoinChat = null;
+  try {
+    await activateChat(chat);
+  } catch (err) {
+    console.error(err);
+    toast("Не удалось войти в чат");
+  }
+});
+joinNameInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); joinSubmit.click(); }
+});
+joinCancel.addEventListener("click", () => {
+  state.pendingJoinChat = null;
+  showHome();
+});
+
+backBtn.addEventListener("click", () => {
+  if (state.uploading > 0) {
+    if (!confirm("Идёт отправка файла. Выйти из чата?")) return;
+  }
+  if (state.recording) stopRecording(true);
+  saveActiveChatMeta();
+  showHome();
 });
 
 copyBtn.addEventListener("click", async () => {
@@ -2055,35 +2608,38 @@ async function start() {
   try {
     localStorage.setItem("seqrchat-own-sids", JSON.stringify([...state.ownSids].slice(-30)));
   } catch (_) {}
+  try {
+    let uid = localStorage.getItem("seqrchat-uid");
+    if (!uid || uid.length < 8) {
+      uid = randomId(9);
+      localStorage.setItem("seqrchat-uid", uid);
+    }
+    state.uid = uid;
+  } catch (_) {
+    state.uid = randomId(9);
+  }
   setupTheme();
   buildEmojiPanel();
   setupMic();
   await loadConfig();
+  state.chats = await loadChatRecords();
   if ("Notification" in window && Notification.permission === "granted") {
     state.notifyEnabled = true;
   }
   updateNotifyMenu();
 
-  const frag = readKeyFragment();
+  const frag = readInviteFragment();
   if (frag) {
     try {
-      const raw = b64url.decode(frag);
-      if (raw.length !== 32) throw new Error("bad key length");
-      state.keyBytes = raw;
-      state.keyB64 = frag;
-      state.channel = b64url.encode(await SC.sha256(raw));
-      showSetupError("");
-      await showChat();
+      await handleInviteFragment(frag);
       return;
-    } catch (_) {
-      state.keyBytes = null;
-      state.keyB64 = null;
-      state.channel = null;
-      showSetup("Некорректный ключ в ссылке — создайте новый ключ и ссылку.");
+    } catch (err) {
+      console.error("Ошибка открытия ссылки:", err);
+      showHome("Не удалось открыть ссылку-приглашение.");
       return;
     }
   }
-  showSetup();
+  showHome();
 }
 
 start().catch((err) => console.error("Ошибка запуска:", err));
